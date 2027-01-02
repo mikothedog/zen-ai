@@ -87,7 +87,8 @@ func (s *toolSession) apply(ctx context.Context, req *ollamaRequest, assistant M
 			return fmt.Errorf("tool failed: %w", err)
 		}
 		// Keep web results and local operations in separate turns.
-		if invocation.name == "web_search" || invocation.name == "web_fetch" {
+		web := invocation.name == "web_search" || invocation.name == "web_fetch"
+		if web {
 			s.policy.Approve = nil
 		} else {
 			s.policy.Web = nil
@@ -98,7 +99,10 @@ func (s *toolSession) apply(ctx context.Context, req *ollamaRequest, assistant M
 		} else {
 			result, err = s.policy.execute(ctx, invocation)
 			if err != nil {
-				return fmt.Errorf("tool failed: %w", err)
+				if !web || s.policy.Web == nil || ctx.Err() != nil {
+					return fmt.Errorf("tool failed: %w", err)
+				}
+				result = "Web tool failed: " + err.Error() + ". Use available results or try a different source. Do not claim you verified this page."
 			}
 			s.counts[invocation]++
 		}

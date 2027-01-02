@@ -3,6 +3,8 @@ package mikoai
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -333,5 +335,30 @@ func TestRepeatedFetchWithinBatch(t *testing.T) {
 				t.Fatal(result)
 			}
 		}
+	}
+}
+
+func TestWebTimeoutAllowsAnswerFromSearchResults(t *testing.T) {
+	p := ToolPolicy{Web: mockWeb(t), Approve: approved.Approve}
+	search := ToolCall{Function: ToolCallFunction{Name: "web_search", Arguments: json.RawMessage(`{"query":"example"}`)}}
+	fetch := ToolCall{ID: "page", Function: ToolCallFunction{Name: "web_fetch", Arguments: json.RawMessage(`{"url":"https://example.com/"}`)}}
+	session := toolSession{policy: p, remaining: maxToolCalls}
+	req := ollamaRequest{Tools: p.tools()}
+	if err := session.apply(t.Context(), &req, Message{ToolCalls: []ToolCall{search}}); err != nil {
+		t.Fatal(err)
+	}
+	p.Web.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("timeout with private request details")
+	})
+	if err := session.apply(t.Context(), &req, Message{ToolCalls: []ToolCall{fetch}}); err != nil {
+		t.Fatal(err)
+	}
+	result := req.Messages[3]
+	if !strings.Contains(req.Messages[1].Content, "Result One") || result.ToolCallID != "page" ||
+		!strings.Contains(result.Content, "TinyFish request failed or timed out") || strings.Contains(result.Content, "private request details") {
+		t.Fatal(req.Messages)
+	}
+	if session.remaining != maxToolCalls-2 || session.policy.Approve != nil {
+		t.Fatal("web failure changed the call budget or local permissions")
 	}
 }
