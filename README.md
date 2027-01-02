@@ -40,6 +40,9 @@ mikoai --no-tools
   Tool-capable models can send queries and URLs containing chat details to TinyFish.
 - **Files and shell commands** — Each request needs your approval. Commands run
   as your user and return their output to the model.
+- **Tool limits** — Each user message allows up to 16 tool calls. If the model
+  requests the same tool with the same input a third time, MikoAI skips that
+  call and asks the model to answer using the results it already has.
 - **Private chat** — Run `mikoai --no-tools` to disable all tools.
 
 [Development and testing](DEVELOPMENT.md) · [MIT license](LICENSE)

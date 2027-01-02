@@ -53,12 +53,20 @@ func (p ToolPolicy) tools() []Tool {
 	return tools
 }
 
-const maxToolCalls = 4
+const (
+	maxToolCalls      = 16
+	maxIdenticalCalls = 2
+)
+
+type toolInvocation struct {
+	name, value string
+}
 
 // A tool session lasts one user turn. Its permissions can only narrow.
 type toolSession struct {
 	policy    ToolPolicy
 	remaining int
+	counts    map[toolInvocation]int
 }
 
 func (s *toolSession) apply(ctx context.Context, req *ollamaRequest, assistant Message) error {
@@ -68,17 +76,31 @@ func (s *toolSession) apply(ctx context.Context, req *ollamaRequest, assistant M
 	if len(req.Tools) == 0 {
 		return errors.New("unexpected tool call")
 	}
+	if s.counts == nil {
+		s.counts = make(map[toolInvocation]int)
+	}
 	req.Messages = append(req.Messages, assistant)
+	repeated := false
 	for _, call := range assistant.ToolCalls {
+		invocation, err := call.Function.invocation()
+		if err != nil {
+			return fmt.Errorf("tool failed: %w", err)
+		}
 		// Keep web results and local operations in separate turns.
-		if call.Function.Name == "web_search" || call.Function.Name == "web_fetch" {
+		if invocation.name == "web_search" || invocation.name == "web_fetch" {
 			s.policy.Approve = nil
 		} else {
 			s.policy.Web = nil
 		}
-		result, err := s.policy.execute(ctx, call.Function.Name, call.Function.Arguments)
-		if err != nil {
-			return fmt.Errorf("tool failed: %w", err)
+		result := "Repeated call skipped. Answer using the results already provided."
+		if s.counts[invocation] >= maxIdenticalCalls {
+			repeated = true
+		} else {
+			result, err = s.policy.execute(ctx, invocation)
+			if err != nil {
+				return fmt.Errorf("tool failed: %w", err)
+			}
+			s.counts[invocation]++
 		}
 		s.remaining--
 		req.Messages = append(req.Messages, Message{
@@ -88,9 +110,9 @@ func (s *toolSession) apply(ctx context.Context, req *ollamaRequest, assistant M
 			Content:    result,
 		})
 	}
-	// With no budget left, ask for a plain summary of the collected results.
+	// End a loop or an exhausted turn with a plain summary.
 	req.Tools = nil
-	if s.remaining > 0 {
+	if s.remaining > 0 && !repeated {
 		req.Tools = s.policy.tools()
 	}
 	return nil
@@ -103,33 +125,49 @@ type toolArgs struct {
 	Command string `json:"command"`
 }
 
-func (p ToolPolicy) execute(ctx context.Context, name string, args json.RawMessage) (string, error) {
+// Count the effective argument, ignoring call IDs and unused JSON fields.
+func (f ToolCallFunction) invocation() (toolInvocation, error) {
 	var a toolArgs
-	if err := json.Unmarshal(args, &a); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
-	}
-	if p.Web != nil {
-		switch name {
-		case "web_search":
-			return p.Web.search(ctx, a.Query)
-		case "web_fetch":
-			return p.Web.fetch(ctx, a.URL)
-		}
-	}
-	if p.Approve == nil {
-		return "", errors.New("tool disabled")
+	if err := json.Unmarshal(f.Arguments, &a); err != nil {
+		return toolInvocation{}, fmt.Errorf("invalid arguments: %w", err)
 	}
 	var value string
-	switch name {
+	switch f.Name {
+	case "web_search":
+		value = strings.TrimSpace(a.Query)
+	case "web_fetch":
+		value, _, _ = strings.Cut(strings.TrimSpace(a.URL), "#")
 	case "read_file":
 		value = a.Path
+	case "run_command":
+		value = a.Command
+	default:
+		return toolInvocation{}, errors.New("unknown tool")
+	}
+	return toolInvocation{f.Name, value}, nil
+}
+
+func (p ToolPolicy) execute(ctx context.Context, call toolInvocation) (string, error) {
+	name, value := call.name, call.value
+	switch name {
+	case "web_search", "web_fetch":
+		if p.Web == nil {
+			return "", errors.New("tool disabled")
+		}
+		if name == "web_search" {
+			return p.Web.search(ctx, value)
+		}
+		return p.Web.fetch(ctx, value)
+	case "read_file":
 		if !filepath.IsAbs(value) {
 			return "", errors.New("expected absolute path")
 		}
 	case "run_command":
-		value = a.Command
 	default:
 		return "", errors.New("unknown tool")
+	}
+	if p.Approve == nil {
+		return "", errors.New("tool disabled")
 	}
 	if strings.TrimSpace(value) == "" || len(value) > 2048 {
 		return "", errors.New("empty or oversized tool argument")

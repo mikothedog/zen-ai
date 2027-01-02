@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -71,15 +72,24 @@ func TestGetTools(t *testing.T) {
 	}
 }
 
+func executeApproved(t *testing.T, name string, args json.RawMessage) (string, error) {
+	t.Helper()
+	call, err := (ToolCallFunction{Name: name, Arguments: args}).invocation()
+	if err != nil {
+		return "", err
+	}
+	return approved.execute(t.Context(), call)
+}
+
 func TestExecuteToolUnknown(t *testing.T) {
-	_, err := approved.execute(t.Context(), "nonexistent", json.RawMessage(`{}`))
+	_, err := executeApproved(t, "nonexistent", json.RawMessage(`{}`))
 	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
 		t.Errorf("expected 'unknown tool' error, got %v", err)
 	}
 }
 
 func TestExecuteToolReadFileInvalidArgs(t *testing.T) {
-	_, err := approved.execute(t.Context(), "read_file", json.RawMessage(`invalid`))
+	_, err := executeApproved(t, "read_file", json.RawMessage(`invalid`))
 	if err == nil || !strings.Contains(err.Error(), "invalid arguments") {
 		t.Errorf("expected 'invalid arguments' error, got %v", err)
 	}
@@ -93,7 +103,7 @@ func TestExecuteToolReadFile(t *testing.T) {
 	}
 
 	args, _ := json.Marshal(toolArgs{Path: path})
-	result, err := approved.execute(t.Context(), "read_file", args)
+	result, err := executeApproved(t, "read_file", args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +114,7 @@ func TestExecuteToolReadFile(t *testing.T) {
 
 func TestExecuteToolRunCommand(t *testing.T) {
 	args, _ := json.Marshal(toolArgs{Command: "echo hello"})
-	result, err := approved.execute(t.Context(), "run_command", args)
+	result, err := executeApproved(t, "run_command", args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +124,7 @@ func TestExecuteToolRunCommand(t *testing.T) {
 }
 
 func TestExecuteToolRunCommandInvalidArgs(t *testing.T) {
-	_, err := approved.execute(t.Context(), "run_command", json.RawMessage(`not json`))
+	_, err := executeApproved(t, "run_command", json.RawMessage(`not json`))
 	if err == nil || !strings.Contains(err.Error(), "invalid arguments") {
 		t.Errorf("expected 'invalid arguments' error, got %v", err)
 	}
@@ -265,6 +275,63 @@ func TestMixedToolBatchBlocked(t *testing.T) {
 		err := session.apply(t.Context(), &req, Message{ToolCalls: calls})
 		if err == nil || session.remaining != maxToolCalls-1 || len(req.Messages) != 2 {
 			t.Errorf("expected only first call in %s then %s to succeed, got %v", calls[0].Function.Name, calls[1].Function.Name, err)
+		}
+	}
+}
+
+func TestToolBatchBudget(t *testing.T) {
+	dir := t.TempDir()
+	calls := make([]ToolCall, 16)
+	for i := range calls {
+		path := filepath.Join(dir, strconv.Itoa(i))
+		if err := os.WriteFile(path, []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args, _ := json.Marshal(toolArgs{Path: path})
+		calls[i].Function = ToolCallFunction{Name: "read_file", Arguments: args}
+	}
+	approvals := 0
+	p := ToolPolicy{Approve: func(context.Context, string, string) bool { approvals++; return true }}
+	session := toolSession{policy: p, remaining: maxToolCalls}
+	req := ollamaRequest{Tools: p.tools()}
+	apply := func(calls []ToolCall) error { return session.apply(t.Context(), &req, Message{ToolCalls: calls}) }
+	if err := apply(calls[:8]); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(calls[7:]); err == nil || approvals != 8 {
+		t.Fatalf("oversized batch: %v, approvals %d", err, approvals)
+	}
+	if err := apply(calls[8:]); err != nil {
+		t.Fatal(err)
+	}
+	if approvals != 16 || len(req.Tools) != 0 || session.remaining != 0 {
+		t.Fatalf("approvals %d, tools %d, remaining %d", approvals, len(req.Tools), session.remaining)
+	}
+	if err := apply(calls[:1]); err == nil || approvals != 16 {
+		t.Fatal("accepted a seventeenth call")
+	}
+}
+
+func TestRepeatedFetchWithinBatch(t *testing.T) {
+	p := ToolPolicy{Web: mockWeb(t)}
+	calls := []ToolCall{}
+	for _, id := range []string{"a", "b", "c"} {
+		args, _ := json.Marshal(toolArgs{URL: "https://example.com/#" + id, Query: id})
+		calls = append(calls, ToolCall{ID: id, Function: ToolCallFunction{Name: "web_fetch", Arguments: args}})
+	}
+	for range 2 {
+		session := toolSession{policy: p, remaining: maxToolCalls}
+		req := ollamaRequest{Tools: p.tools()}
+		if err := session.apply(t.Context(), &req, Message{ToolCalls: calls}); err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Tools) != 0 || len(req.Messages) != 4 {
+			t.Fatal("expected three results and no further tools")
+		}
+		for i, result := range req.Messages[1:] {
+			if result.ToolCallID != calls[i].ID || strings.Contains(result.Content, "skipped") != (i == 2) {
+				t.Fatal(result)
+			}
 		}
 	}
 }

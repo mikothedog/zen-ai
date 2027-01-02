@@ -176,15 +176,29 @@ func TestToolLimits(t *testing.T) {
 	}
 }
 
-func TestToolLoopBudget(t *testing.T) {
+func TestRepeatedToolCallEndsLoop(t *testing.T) {
+	rounds := 0
 	api := mockChat(t, func(w http.ResponseWriter, r *http.Request) {
+		rounds++
+		if rounds > 3 {
+			var req ollamaRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			if len(req.Tools) != 0 || !strings.Contains(req.Messages[len(req.Messages)-1].Content, "skipped") {
+				t.Error("expected plain summary after repeated call")
+			}
+			fmt.Fprintln(w, `{"message":{"content":"summary"},"done":true}`)
+			return
+		}
 		fmt.Fprintln(w, `{"message":{"tool_calls":[{"function":{"name":"run_command","arguments":{"command":"echo ok"}}}]},"done":true}`)
 	})
 	calls := 0
-	policy := ToolPolicy{Approve: func(context.Context, string, string) bool { calls++; return calls <= maxToolCalls }}
+	policy := ToolPolicy{Approve: func(context.Context, string, string) bool { calls++; return true }}
 	rec := httptest.NewRecorder()
 	api.stream(t.Context(), rec, ChatRequest{Model: "local"}, policy)
-	if calls != maxToolCalls || !strings.Contains(rec.Body.String(), "limit reached") {
+	if calls != 2 || rounds != 4 || !strings.Contains(rec.Body.String(), "summary") {
 		t.Error(calls, rec.Body.String())
 	}
 }

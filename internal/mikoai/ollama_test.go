@@ -327,7 +327,7 @@ func TestLastToolRoundRequestsPlainSummary(t *testing.T) {
 			if len(req.Tools) == 0 {
 				t.Error("missing tools before budget exhausted")
 			}
-			fmt.Fprintln(w, `{"message":{"tool_calls":[{"function":{"name":"run_command","arguments":{"command":"echo ok"}}}]},"done":true}`)
+			fmt.Fprintf(w, `{"message":{"tool_calls":[{"function":{"name":"run_command","arguments":{"command":"echo %d"}}}]},"done":true}`, rounds)
 			return
 		}
 		if req.Tools != nil {
